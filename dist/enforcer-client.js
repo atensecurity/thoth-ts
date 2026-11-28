@@ -65,6 +65,19 @@ function defaultIdentityBinding(config) {
     }
     return binding;
 }
+// The identity binding of a flagged request when data handling is configured: the ids the SDK sets
+// by default and nothing from the caller's own binding, which can carry free text and does not go
+// through the data handling transform on this request.
+function identifiersOnlyBinding(config) {
+    const binding = {
+        agent_id: config.agentId,
+        tenant_id: config.tenantId,
+    };
+    if (config.userId) {
+        binding.user_id = config.userId;
+    }
+    return binding;
+}
 const MAX_WALK_NODES = 5000000;
 /**
  * True when NaN, Infinity or -Infinity appears anywhere in the tree, or when the tree is
@@ -117,6 +130,7 @@ let flaggedFailureLogged = false;
 /** Forgets the cached capability answer and the once-only logs (for tests). */
 export function resetClientRequestErrorCapability() {
     capabilityCache.clear();
+    capabilityInFlight.clear();
     unsupportedLogged.clear();
     flaggedFailureLogged = false;
 }
@@ -131,23 +145,85 @@ function authHeaders(config) {
 // Asks the enforcer once whether it records client_request_error, and caches the answer. A
 // missing key, any error or a non-2xx means unsupported; the flag is then not sent, because an
 // enforcer that ignores it would log an ALLOW for a call that enforcing would have blocked.
-async function enforcerRecordsClientRequestError(config) {
+// What a flagged request keeps when the client has any data handling configured.
+export const FLAGGED_IDENTIFIER_FIELDS = new Set([
+    "agent_id",
+    "tenant_id",
+    "user_id",
+    "tool_name",
+    "session_id",
+    "session_tool_calls",
+    "approved_scope",
+    "enforcement_mode",
+    "environment",
+    "identity_binding",
+    "client_request_error",
+    "enforcement_trace_id",
+    "action_attestation_id",
+    "data_classification",
+]);
+const HEALTH_BODY_LIMIT = 64 * 1024;
+const capabilityInFlight = new Map();
+// Reads at most `limit` bytes of a response body; undefined when it is larger.
+async function readBounded(resp, limit) {
+    if (resp.body && typeof resp.body.getReader === "function") {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let total = 0;
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done)
+                break;
+            total += value.byteLength;
+            if (total > limit) {
+                void reader.cancel();
+                return undefined;
+            }
+            chunks.push(value);
+        }
+        return new TextDecoder().decode(Buffer.concat(chunks.map((c) => Buffer.from(c))));
+    }
+    const text = await resp.text();
+    return text.length > limit ? undefined : text;
+}
+// Asks the enforcer once whether it records client_request_error, and caches the answer. A
+// missing key, any error or a non-2xx means unsupported; the flag is then not sent, because an
+// enforcer that ignores it would log an ALLOW for a call that enforcing would have blocked.
+// /health is unauthenticated, so no credential is sent to it, a redirect is an error, the body
+// read is capped, and concurrent callers share one probe.
+function enforcerRecordsClientRequestError(config) {
     const base = config.apiUrl.replace(/\/$/, "");
     const cached = capabilityCache.get(base);
     if (cached !== undefined && Date.now() < cached.until) {
-        return cached.supported;
+        return Promise.resolve(cached.supported);
     }
+    const running = capabilityInFlight.get(base);
+    if (running !== undefined)
+        return running;
+    const probe = probeCapability(base).finally(() => {
+        capabilityInFlight.delete(base);
+    });
+    capabilityInFlight.set(base, probe);
+    return probe;
+}
+async function probeCapability(base) {
     let supported = false;
     let errored = false;
     try {
         const resp = await fetch(`${base}/health`, {
             method: "GET",
-            headers: authHeaders(config),
+            redirect: "error",
             signal: AbortSignal.timeout(FLAGGED_TIMEOUT_MS),
         });
         if (resp.ok) {
-            const body = (await resp.json());
-            supported = body?.capabilities?.client_request_error === true;
+            const text = await readBounded(resp, HEALTH_BODY_LIMIT);
+            if (text === undefined) {
+                errored = true;
+            }
+            else {
+                const body = JSON.parse(text);
+                supported = body?.capabilities?.client_request_error === true;
+            }
         }
         else {
             errored = true;
@@ -182,7 +258,7 @@ export async function reportClientRequestError(config, toolName, sessionId, sess
         const traceId = enforcementTraceId ?? config.enforcementTraceId;
         const attestationId = actionAttestationId ?? config.actionAttestationId ?? crypto.randomUUID();
         const handling = dataHandlingFor(config);
-        const requestBody = JSON.stringify({
+        const full = {
             agent_id: config.agentId,
             tenant_id: config.tenantId,
             user_id: config.userId,
@@ -192,27 +268,31 @@ export async function reportClientRequestError(config, toolName, sessionId, sess
             approved_scope: config.approvedScope,
             enforcement_mode: config.enforcement,
             environment: config.environment,
-            identity_binding: defaultIdentityBinding(config),
+            identity_binding: handling === undefined
+                ? defaultIdentityBinding(config)
+                : identifiersOnlyBinding(config),
             client_request_error: error,
             ...(traceId !== undefined && { enforcement_trace_id: traceId }),
             action_attestation_id: attestationId,
             ...(config.dataClassification !== undefined && {
                 data_classification: config.dataClassification,
             }),
-            // Free-text context can carry what the workspace's data handling is set to withhold, and
-            // this request does not go through that transform. When data handling is configured, send
-            // identifiers only.
-            ...(handling === undefined && {
-                ...(metadata !== undefined && { metadata }),
-                ...(config.sessionIntent !== undefined && {
-                    session_intent: config.sessionIntent,
-                }),
-                ...(config.purpose !== undefined && { purpose: config.purpose }),
-                ...(config.taskContext !== undefined && {
-                    task_context: config.taskContext,
-                }),
+            ...(metadata !== undefined && { metadata }),
+            ...(config.sessionIntent !== undefined && {
+                session_intent: config.sessionIntent,
             }),
-        });
+            ...(config.purpose !== undefined && { purpose: config.purpose }),
+            ...(config.taskContext !== undefined && {
+                task_context: config.taskContext,
+            }),
+        };
+        // Free-text context can carry what the workspace's data handling is set to withhold, and
+        // this request does not go through that transform. When data handling is configured, only
+        // the allowlisted identifier fields are sent, so a field added later is not sent by default.
+        const body = handling === undefined
+            ? full
+            : Object.fromEntries(Object.entries(full).filter(([key]) => FLAGGED_IDENTIFIER_FIELDS.has(key)));
+        const requestBody = JSON.stringify(body);
         // The culprit may be outside the arguments (a huge task context, say): a request that is
         // still too large without them is not sent, as before.
         if (new TextEncoder().encode(requestBody).length > MAX_REQUEST_BYTES) {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  FLAGGED_IDENTIFIER_FIELDS,
   MAX_REQUEST_BYTES,
   checkEnforce,
   resetClientRequestErrorCapability,
@@ -440,4 +441,99 @@ describe("the flagged request and the workspace's data handling", () => {
       expect(body.data_classification).toBe("internal");
     },
   );
+
+  it.each([
+    ["unset", {}, true],
+    ["prompts", { dataHandlingPrompts: "drop" }, false],
+    ["tool arguments", { dataHandlingToolArguments: "hash" }, false],
+  ])(
+    "the identity binding carries the caller's own keys only when data handling is %s",
+    async (_name, handling, keepsCallerKeys) => {
+      const fetchMock = fakeServer();
+      const agent = await governed(EnforcementMode.OBSERVE, fetchMock, {
+        userId: "user_1",
+        identityBinding: {
+          agent_id: "agent_1",
+          tenant_id: "tenant_1",
+          note: "binding-text-SENTINEL",
+        },
+        ...handling,
+      });
+      await agent.tools[0].run({ amount: Number.NaN });
+      const [body] = enforcePosts(fetchMock);
+      expect(body.client_request_error).toBe("non_finite_number");
+      if (keepsCallerKeys) {
+        expect(body.identity_binding.note).toBe("binding-text-SENTINEL");
+      } else {
+        expect(Object.keys(body.identity_binding).sort()).toEqual([
+          "agent_id",
+          "tenant_id",
+          "user_id",
+        ]);
+        expect(JSON.stringify(body)).not.toContain("SENTINEL");
+      }
+    },
+  );
+
+  it("sends only allowlisted fields when data handling is configured", async () => {
+    const fetchMock = fakeServer();
+    const agent = await governed(EnforcementMode.OBSERVE, fetchMock, {
+      ...context,
+      dataHandlingPrompts: "drop",
+    });
+    await agent.tools[0].run({ amount: Number.NaN });
+    const [body] = enforcePosts(fetchMock);
+    for (const key of Object.keys(body)) {
+      expect(FLAGGED_IDENTIFIER_FIELDS.has(key)).toBe(true);
+    }
+  });
+});
+
+describe("the capability probe", () => {
+  beforeEach(() => {
+    resetClientRequestErrorCapability();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("sends no credential to /health and refuses redirects", async () => {
+    const fetchMock = fakeServer();
+    const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+    await agent.tools[0].run({ amount: Number.NaN });
+    const [url, init] = healthGets(fetchMock)[0] as [string, RequestInit];
+    expect(String(url)).toMatch(/\/health$/);
+    const headers = JSON.stringify(init.headers ?? {}).toLowerCase();
+    expect(headers).not.toContain("key_1");
+    expect(headers).not.toContain("authorization");
+    expect(init.redirect).toBe("error");
+  });
+
+  it("treats an oversized /health body as unsupported and sends nothing", async () => {
+    const fetchMock = fakeServer({
+      health: reply(200, {
+        capabilities: { client_request_error: true },
+        pad: "x".repeat(70_000),
+      }),
+    });
+    const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+    await agent.tools[0].run({ amount: Number.NaN });
+    expect(agent.tools[0].calls).toHaveLength(1);
+    expect(enforcePosts(fetchMock)).toHaveLength(0);
+  });
+
+  it("shares one probe between concurrent unbuildable calls", async () => {
+    const fetchMock = fakeServer();
+    const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+    await Promise.all([
+      agent.tools[0].run({ amount: Number.NaN }),
+      agent.tools[0].run({ amount: Infinity }),
+      agent.tools[0].run({ when: new Date("nope") }),
+    ]);
+    expect(healthGets(fetchMock)).toHaveLength(1);
+    expect(enforcePosts(fetchMock)).toHaveLength(3);
+  });
 });

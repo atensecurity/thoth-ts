@@ -15,6 +15,7 @@ export declare function hasNonFiniteNumber(root: unknown, limit?: number): boole
 export type ClientRequestError = "non_finite_number" | "unserialisable_value" | "too_deep" | "invalid_date" | "too_large";
 /** Forgets the cached capability answer and the once-only logs (for tests). */
 export declare function resetClientRequestErrorCapability(): void;
+export declare const FLAGGED_IDENTIFIER_FIELDS: ReadonlySet<string>;
 /**
  * In observe mode, tells the enforcer that a call's request could not be built, so the observe
  * summary counts it as a would-have-blocked. The request carries the class only: no arguments,
