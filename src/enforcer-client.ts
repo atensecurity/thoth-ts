@@ -7,6 +7,7 @@ import { loadScanner } from "./local-scan.js";
 import {
   EnforcementDecision,
   DecisionType,
+  EnforcementMode,
   HumanExplanation,
   ThothConfig,
 } from "./models.js";
@@ -162,6 +163,167 @@ function isRetryableStatus(status: number): boolean {
   return status === 429 || status >= 500;
 }
 
+/**
+ * Why a request could not be built. A closed set: the enforcer answers 422 to anything else,
+ * so a class is never made up from an error message (which can quote a value).
+ */
+export type ClientRequestError =
+  | "non_finite_number"
+  | "unserialisable_value"
+  | "too_deep"
+  | "invalid_date"
+  | "too_large";
+
+const CAPABILITY_TTL_MS = 10 * 60 * 1000;
+// An error is not an answer about the enforcer, so it is asked again sooner.
+const CAPABILITY_ERROR_TTL_MS = 60 * 1000;
+const FLAGGED_TIMEOUT_MS = 2000;
+const capabilityCache = new Map<
+  string,
+  { supported: boolean; until: number }
+>();
+const unsupportedLogged = new Set<string>();
+let flaggedFailureLogged = false;
+
+/** Forgets the cached capability answer and the once-only logs (for tests). */
+export function resetClientRequestErrorCapability(): void {
+  capabilityCache.clear();
+  unsupportedLogged.clear();
+  flaggedFailureLogged = false;
+}
+
+function authHeaders(config: { apiKey?: string }): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (config.apiKey) {
+    headers["Authorization"] = `Bearer ${config.apiKey}`;
+    headers["X-Api-Key"] = config.apiKey;
+  }
+  return headers;
+}
+
+// Asks the enforcer once whether it records client_request_error, and caches the answer. A
+// missing key, any error or a non-2xx means unsupported; the flag is then not sent, because an
+// enforcer that ignores it would log an ALLOW for a call that enforcing would have blocked.
+async function enforcerRecordsClientRequestError(config: {
+  apiUrl: string;
+  apiKey?: string;
+}): Promise<boolean> {
+  const base = config.apiUrl.replace(/\/$/, "");
+  const cached = capabilityCache.get(base);
+  if (cached !== undefined && Date.now() < cached.until) {
+    return cached.supported;
+  }
+  let supported = false;
+  let errored = false;
+  try {
+    const resp = await fetch(`${base}/health`, {
+      method: "GET",
+      headers: authHeaders(config),
+      signal: AbortSignal.timeout(FLAGGED_TIMEOUT_MS),
+    });
+    if (resp.ok) {
+      const body = (await resp.json()) as {
+        capabilities?: { client_request_error?: unknown };
+      } | null;
+      supported = body?.capabilities?.client_request_error === true;
+    } else {
+      errored = true;
+    }
+  } catch {
+    errored = true;
+  }
+  capabilityCache.set(base, {
+    supported,
+    until: Date.now() + (errored ? CAPABILITY_ERROR_TTL_MS : CAPABILITY_TTL_MS),
+  });
+  if (!supported && !unsupportedLogged.has(base)) {
+    unsupportedLogged.add(base);
+    console.warn(
+      "thoth: the enforcer does not report client_request_error support; observe mode will not record calls whose request cannot be built",
+    );
+  }
+  return supported;
+}
+
+/**
+ * In observe mode, tells the enforcer that a call's request could not be built, so the observe
+ * summary counts it as a would-have-blocked. The request carries the class only: no arguments,
+ * no scan findings, no error text. The reply is ignored and every failure is swallowed, so the
+ * tool always runs. Enforce mode sends nothing: the SDK blocks the call itself.
+ */
+export async function reportClientRequestError(
+  config: EnforceConfig,
+  toolName: string,
+  sessionId: string,
+  sessionToolCalls: string[],
+  error: ClientRequestError,
+  enforcementTraceId?: string,
+  actionAttestationId?: string,
+): Promise<void> {
+  if (config.enforcement !== EnforcementMode.OBSERVE) return;
+  try {
+    const metadata =
+      config.policyContext !== undefined
+        ? { policy_context: config.policyContext }
+        : undefined;
+    const traceId = enforcementTraceId ?? config.enforcementTraceId;
+    const attestationId =
+      actionAttestationId ?? config.actionAttestationId ?? crypto.randomUUID();
+    const handling = dataHandlingFor(config);
+    const requestBody = JSON.stringify({
+      agent_id: config.agentId,
+      tenant_id: config.tenantId,
+      user_id: config.userId,
+      tool_name: toolName,
+      session_id: sessionId,
+      session_tool_calls: sessionToolCalls,
+      approved_scope: config.approvedScope,
+      enforcement_mode: config.enforcement,
+      environment: config.environment,
+      identity_binding: defaultIdentityBinding(config),
+      client_request_error: error,
+      ...(traceId !== undefined && { enforcement_trace_id: traceId }),
+      action_attestation_id: attestationId,
+      ...(config.dataClassification !== undefined && {
+        data_classification: config.dataClassification,
+      }),
+      // Free-text context can carry what the workspace's data handling is set to withhold, and
+      // this request does not go through that transform. When data handling is configured, send
+      // identifiers only.
+      ...(handling === undefined && {
+        ...(metadata !== undefined && { metadata }),
+        ...(config.sessionIntent !== undefined && {
+          session_intent: config.sessionIntent,
+        }),
+        ...(config.purpose !== undefined && { purpose: config.purpose }),
+        ...(config.taskContext !== undefined && {
+          task_context: config.taskContext,
+        }),
+      }),
+    });
+    // The culprit may be outside the arguments (a huge task context, say): a request that is
+    // still too large without them is not sent, as before.
+    if (new TextEncoder().encode(requestBody).length > MAX_REQUEST_BYTES) {
+      return;
+    }
+    if (!(await enforcerRecordsClientRequestError(config))) return;
+    await fetch(`${config.apiUrl.replace(/\/$/, "")}/v1/enforce`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders(config) },
+      body: requestBody,
+      signal: AbortSignal.timeout(FLAGGED_TIMEOUT_MS),
+    });
+  } catch {
+    if (!flaggedFailureLogged) {
+      flaggedFailureLogged = true;
+      console.warn(
+        "thoth: observe mode could not record a call whose request cannot be built (tool=%s)",
+        toolName,
+      );
+    }
+  }
+}
+
 export async function checkEnforce(
   config: EnforceConfig,
   toolName: string,
@@ -175,6 +337,15 @@ export async function checkEnforce(
     console.error(
       "thoth: tool arguments hold a non-finite number, blocked locally (tool=%s)",
       toolName,
+    );
+    await reportClientRequestError(
+      config,
+      toolName,
+      sessionId,
+      sessionToolCalls,
+      "non_finite_number",
+      enforcementTraceId,
+      actionAttestationId,
     );
     return REQUEST_NOT_BUILT;
   }
@@ -235,6 +406,15 @@ export async function checkEnforce(
     console.error(
       "thoth: request larger than the enforcer limit, blocked locally (tool=%s)",
       toolName,
+    );
+    await reportClientRequestError(
+      config,
+      toolName,
+      sessionId,
+      sessionToolCalls,
+      "too_large",
+      enforcementTraceId,
+      actionAttestationId,
     );
     return REQUEST_TOO_LARGE;
   }

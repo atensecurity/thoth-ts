@@ -14,6 +14,8 @@ import {
 import {
   awaitStepUpDecision,
   checkEnforce,
+  reportClientRequestError,
+  type ClientRequestError,
   hasNonFiniteNumber,
   requestHumanExplanation,
 } from "./enforcer-client.js";
@@ -217,7 +219,7 @@ function isAsyncGeneratorFunction(
  * invalid Date. The call is blocked, and nothing is sent about it.
  */
 class UnbuildableArgs extends Error {
-  constructor() {
+  constructor(readonly kind: ClientRequestError) {
     super("request could not be built");
   }
 }
@@ -246,7 +248,7 @@ function toSerializable(
   }
   if (value == null) return value;
   if (typeof value === "number" && !Number.isFinite(value)) {
-    throw new UnbuildableArgs();
+    throw new UnbuildableArgs("non_finite_number");
   }
   if (
     typeof value === "string" ||
@@ -259,7 +261,9 @@ function toSerializable(
   if (typeof value === "symbol") return value.toString();
   if (typeof value === "function") return "[function]";
   if (value instanceof Date) {
-    if (Number.isNaN(value.getTime())) throw new UnbuildableArgs();
+    if (Number.isNaN(value.getTime())) {
+      throw new UnbuildableArgs("invalid_date");
+    }
     return value.toISOString();
   }
   if (typeof value !== "object") return String(value);
@@ -267,7 +271,9 @@ function toSerializable(
   if (depth > MAX_SERIALIZE_DEPTH) {
     // The subtree is sent as one string, so look inside it first: JSON would
     // turn a non-finite number in it into null.
-    if (hasNonFiniteNumber(value)) throw new UnbuildableArgs();
+    if (hasNonFiniteNumber(value)) {
+      throw new UnbuildableArgs("non_finite_number");
+    }
     try {
       return JSON.stringify(value) ?? String(value);
     } catch {
@@ -326,21 +332,24 @@ function toolArgsFromCall(
   return { args: toSerializable(args, seen) };
 }
 
-/** True when the call's arguments cannot be built into a request. */
-function argsUnbuildable(args: unknown[]): boolean {
+/** Why the call's arguments cannot be built into a request, or undefined when they can. */
+function argsUnbuildableKind(args: unknown[]): ClientRequestError | undefined {
   try {
     toolArgsFromCall(args);
-    return false;
+    return undefined;
   } catch (err) {
-    if (err instanceof UnbuildableArgs) return true;
+    if (err instanceof UnbuildableArgs) return err.kind;
     throw err;
   }
 }
 
+/** True when the call's arguments cannot be built into a request. */
+function argsUnbuildable(args: unknown[]): boolean {
+  return argsUnbuildableKind(args) !== undefined;
+}
+
 /** The call's arguments for telemetry, or undefined when they cannot be built. */
-function safeToolArgs(
-  args: unknown[],
-): Record<string, unknown> | undefined {
+function safeToolArgs(args: unknown[]): Record<string, unknown> | undefined {
   try {
     return toolArgsFromCall(args);
   } catch (err) {
@@ -1098,10 +1107,23 @@ export function openSession(
       actionAttestationId: string,
     ): Promise<EnforceOutcome> => {
       if (cfg.enforcement === EnforcementMode.OBSERVE) {
-        if (argsUnbuildable(args)) {
+        const unbuildable = argsUnbuildableKind(args);
+        if (unbuildable !== undefined) {
+          // Only the class is logged and sent, never a value. The record is best effort:
+          // it never fails the call and waits no longer than its short timeouts.
           console.error(
-            "thoth: observe mode, request could not be built, nothing sent (tool=%s)",
+            "thoth: observe mode, request could not be built (tool=%s kind=%s)",
             toolName,
+            unbuildable,
+          );
+          await reportClientRequestError(
+            cfg,
+            toolName,
+            sessionId,
+            pendingSessionToolCalls(toolCalls, toolName),
+            unbuildable,
+            enforcementTraceId,
+            actionAttestationId,
           );
           return { effectiveArgs: args };
         }

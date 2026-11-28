@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { ThothPolicyViolation, EnforcementMode, DecisionType, SourceType, EventType, } from "./models.js";
-import { awaitStepUpDecision, checkEnforce, hasNonFiniteNumber, requestHumanExplanation, } from "./enforcer-client.js";
+import { awaitStepUpDecision, checkEnforce, reportClientRequestError, hasNonFiniteNumber, requestHumanExplanation, } from "./enforcer-client.js";
 import { emitBehavioralEvent } from "./emitter.js";
 import { argumentsWithheld, dataHandlingFor, localScanEnabled, } from "./data-handling.js";
 // A lower layer (an MCP client under a framework's tool) may skip checking the
@@ -162,8 +162,9 @@ function isAsyncGeneratorFunction(fn) {
  * invalid Date. The call is blocked, and nothing is sent about it.
  */
 class UnbuildableArgs extends Error {
-    constructor() {
+    constructor(kind) {
         super("request could not be built");
+        this.kind = kind;
     }
 }
 const MAX_SERIALIZE_DEPTH = 64;
@@ -185,7 +186,7 @@ function toSerializable(value, seen, depth = 0, budget = { left: MAX_SERIALIZE_N
     if (value == null)
         return value;
     if (typeof value === "number" && !Number.isFinite(value)) {
-        throw new UnbuildableArgs();
+        throw new UnbuildableArgs("non_finite_number");
     }
     if (typeof value === "string" ||
         typeof value === "number" ||
@@ -199,8 +200,9 @@ function toSerializable(value, seen, depth = 0, budget = { left: MAX_SERIALIZE_N
     if (typeof value === "function")
         return "[function]";
     if (value instanceof Date) {
-        if (Number.isNaN(value.getTime()))
-            throw new UnbuildableArgs();
+        if (Number.isNaN(value.getTime())) {
+            throw new UnbuildableArgs("invalid_date");
+        }
         return value.toISOString();
     }
     if (typeof value !== "object")
@@ -210,8 +212,9 @@ function toSerializable(value, seen, depth = 0, budget = { left: MAX_SERIALIZE_N
     if (depth > MAX_SERIALIZE_DEPTH) {
         // The subtree is sent as one string, so look inside it first: JSON would
         // turn a non-finite number in it into null.
-        if (hasNonFiniteNumber(value))
-            throw new UnbuildableArgs();
+        if (hasNonFiniteNumber(value)) {
+            throw new UnbuildableArgs("non_finite_number");
+        }
         try {
             return JSON.stringify(value) ?? String(value);
         }
@@ -260,17 +263,21 @@ function toolArgsFromCall(args) {
     }
     return { args: toSerializable(args, seen) };
 }
-/** True when the call's arguments cannot be built into a request. */
-function argsUnbuildable(args) {
+/** Why the call's arguments cannot be built into a request, or undefined when they can. */
+function argsUnbuildableKind(args) {
     try {
         toolArgsFromCall(args);
-        return false;
+        return undefined;
     }
     catch (err) {
         if (err instanceof UnbuildableArgs)
-            return true;
+            return err.kind;
         throw err;
     }
+}
+/** True when the call's arguments cannot be built into a request. */
+function argsUnbuildable(args) {
+    return argsUnbuildableKind(args) !== undefined;
 }
 /** The call's arguments for telemetry, or undefined when they cannot be built. */
 function safeToolArgs(args) {
@@ -830,8 +837,12 @@ export function openSession(config, options = {}) {
         };
         const enforce = async (args, actionAttestationId) => {
             if (cfg.enforcement === EnforcementMode.OBSERVE) {
-                if (argsUnbuildable(args)) {
-                    console.error("thoth: observe mode, request could not be built, nothing sent (tool=%s)", toolName);
+                const unbuildable = argsUnbuildableKind(args);
+                if (unbuildable !== undefined) {
+                    // Only the class is logged and sent, never a value. The record is best effort:
+                    // it never fails the call and waits no longer than its short timeouts.
+                    console.error("thoth: observe mode, request could not be built (tool=%s kind=%s)", toolName, unbuildable);
+                    await reportClientRequestError(cfg, toolName, sessionId, pendingSessionToolCalls(toolCalls, toolName), unbuildable, enforcementTraceId, actionAttestationId);
                     return { effectiveArgs: args };
                 }
                 // Observe still asks the enforcer: it records what it would have held
