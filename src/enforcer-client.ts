@@ -272,7 +272,7 @@ async function readBounded(
 // Asks the enforcer once whether it records client_request_error, and caches the answer. A
 // missing key, any error or a non-2xx means unsupported; the flag is then not sent, because an
 // enforcer that ignores it would log an ALLOW for a call that enforcing would have blocked.
-// /health is unauthenticated, so no credential is sent to it, a redirect is an error, the body
+// The capability requests are unauthenticated, so no credential is sent, a redirect is an error, the body
 // read is capped, and concurrent callers share one probe.
 function enforcerRecordsClientRequestError(config: {
   apiUrl: string;
@@ -292,30 +292,40 @@ function enforcerRecordsClientRequestError(config: {
   return probe;
 }
 
-async function probeCapability(base: string): Promise<boolean> {
-  let supported = false;
-  let errored = false;
+// One GET of a capability document. supported is true only for a clean 2xx answer that says
+// capabilities.client_request_error === true; errored marks an error, a non-2xx, an oversized
+// body or a body that is not JSON, which is not an answer about the enforcer.
+async function readCapability(
+  url: string,
+): Promise<{ supported: boolean; errored: boolean }> {
   try {
-    const resp = await fetch(`${base}/health`, {
+    const resp = await fetch(url, {
       method: "GET",
       redirect: "error",
       signal: AbortSignal.timeout(FLAGGED_TIMEOUT_MS),
     });
-    if (resp.ok) {
-      const text = await readBounded(resp, HEALTH_BODY_LIMIT);
-      if (text === undefined) {
-        errored = true;
-      } else {
-        const body = JSON.parse(text) as {
-          capabilities?: { client_request_error?: unknown };
-        } | null;
-        supported = body?.capabilities?.client_request_error === true;
-      }
-    } else {
-      errored = true;
-    }
+    if (!resp.ok) return { supported: false, errored: true };
+    const text = await readBounded(resp, HEALTH_BODY_LIMIT);
+    if (text === undefined) return { supported: false, errored: true };
+    const body = JSON.parse(text) as {
+      capabilities?: { client_request_error?: unknown };
+    } | null;
+    return {
+      supported: body?.capabilities?.client_request_error === true,
+      errored: false,
+    };
   } catch {
-    errored = true;
+    return { supported: false, errored: true };
+  }
+}
+
+// /v1/capabilities is read first: on the hosted API only /v1/* reaches the enforcer. Anything
+// but a supported answer falls back to /health, which an older or customer-hosted enforcer
+// still answers; the result cached is the final outcome (the /health one after a fallback).
+async function probeCapability(base: string): Promise<boolean> {
+  let { supported, errored } = await readCapability(`${base}/v1/capabilities`);
+  if (!supported) {
+    ({ supported, errored } = await readCapability(`${base}/health`));
   }
   capabilityCache.set(base, {
     supported,

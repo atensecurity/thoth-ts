@@ -19,6 +19,10 @@ class FakeAgent {
         this.tools = [new FakeTool()];
     }
 }
+const supportedAnswer = reply(200, {
+    status: "ok",
+    capabilities: { client_request_error: true },
+});
 function reply(status, body) {
     return {
         ok: status >= 200 && status < 300,
@@ -27,13 +31,20 @@ function reply(status, body) {
         text: () => Promise.resolve(JSON.stringify(body)),
     };
 }
-// health: what GET /health answers; enforce: what POST /v1/enforce answers.
+// v1: what GET /v1/capabilities answers (default: an older enforcer, 404); health: what
+// GET /health answers; enforce: what POST /v1/enforce answers.
 function fakeServer(opts = {}) {
     const supported = reply(200, {
         status: "ok",
         capabilities: { client_request_error: true },
     });
     const route = (url) => {
+        if (url.endsWith("/v1/capabilities")) {
+            const v = opts.v1 ?? reply(404, { error: "not found" });
+            if (v instanceof Error)
+                return Promise.reject(v);
+            return Promise.resolve(v);
+        }
         if (url.endsWith("/health")) {
             const h = opts.health ?? supported;
             if (h instanceof Error)
@@ -56,6 +67,9 @@ function enforcePosts(fetchMock) {
     return fetchMock.mock.calls
         .filter(([u]) => String(u).endsWith("/v1/enforce"))
         .map(([, init]) => JSON.parse(String(init.body)));
+}
+function capabilityGets(fetchMock) {
+    return fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/v1/capabilities"));
 }
 function healthGets(fetchMock) {
     return fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/health"));
@@ -122,6 +136,9 @@ describe("observe mode records a request the SDK cannot build", () => {
         const probe = healthGets(fetchMock)[0];
         expect(probe[1].method).toBe("GET");
         expect(probe[1].body).toBeUndefined();
+        const v1probe = capabilityGets(fetchMock)[0];
+        expect(v1probe[1].method).toBe("GET");
+        expect(v1probe[1].body).toBeUndefined();
     });
     it("uses a new action_attestation_id per call and a stable trace id", async () => {
         const fetchMock = fakeServer();
@@ -169,7 +186,7 @@ describe("observe mode records a request the SDK cannot build", () => {
             .mock.calls.filter((c) => JSON.stringify(c).includes("client_request_error"));
         expect(unsupportedLogs).toHaveLength(1);
     });
-    it("reads /health once and caches it for about ten minutes", async () => {
+    it("reads the capability once and caches it for about ten minutes", async () => {
         const fetchMock = fakeServer();
         const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
         let now = Date.now();
@@ -177,12 +194,14 @@ describe("observe mode records a request the SDK cannot build", () => {
         await agent.tools[0].run({ a: Number.NaN });
         await agent.tools[0].run({ a: Number.NaN });
         expect(healthGets(fetchMock)).toHaveLength(1);
+        expect(capabilityGets(fetchMock)).toHaveLength(1);
         now += 5 * 60 * 1000;
         await agent.tools[0].run({ a: Number.NaN });
         expect(healthGets(fetchMock)).toHaveLength(1);
         now += 6 * 60 * 1000;
         await agent.tools[0].run({ a: Number.NaN });
         expect(healthGets(fetchMock)).toHaveLength(2);
+        expect(capabilityGets(fetchMock)).toHaveLength(2);
         expect(enforcePosts(fetchMock)).toHaveLength(4);
         clock.mockRestore();
     });
@@ -191,6 +210,7 @@ describe("observe mode records a request the SDK cannot build", () => {
         const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
         await agent.tools[0].run({ a: 1 });
         expect(healthGets(fetchMock)).toHaveLength(0);
+        expect(capabilityGets(fetchMock)).toHaveLength(0);
     });
     it.each([
         ["a rejected request", new Error("down")],
@@ -215,14 +235,19 @@ describe("observe mode records a request the SDK cannot build", () => {
         const fetchMock = fakeServer();
         const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
         await agent.tools[0].run({ a: Number.NaN });
-        const ours = fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/health") || String(u).endsWith("/v1/enforce"));
-        expect(ours).toHaveLength(2);
+        const ours = fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/v1/capabilities") ||
+            String(u).endsWith("/health") ||
+            String(u).endsWith("/v1/enforce"));
+        expect(ours).toHaveLength(3);
         for (const [, init] of ours) {
             expect(init.signal).toBeInstanceOf(AbortSignal);
         }
     });
     it("does not hang the call when the flagged request never answers", async () => {
         const fetchMock = vi.fn((url, init) => {
+            if (String(url).endsWith("/v1/capabilities")) {
+                return Promise.resolve(reply(404, {}));
+            }
             if (String(url).endsWith("/health")) {
                 return Promise.resolve(reply(200, { capabilities: { client_request_error: true } }));
             }
@@ -406,16 +431,21 @@ describe("the capability probe", () => {
         vi.restoreAllMocks();
         vi.unstubAllGlobals();
     });
-    it("sends no credential to /health and refuses redirects", async () => {
+    it("sends no credential to either probe and refuses redirects", async () => {
         const fetchMock = fakeServer();
         const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
         await agent.tools[0].run({ amount: Number.NaN });
+        const [v1url, v1init] = capabilityGets(fetchMock)[0];
         const [url, init] = healthGets(fetchMock)[0];
+        expect(String(v1url)).toMatch(/\/v1\/capabilities$/);
         expect(String(url)).toMatch(/\/health$/);
-        const headers = JSON.stringify(init.headers ?? {}).toLowerCase();
-        expect(headers).not.toContain("key_1");
-        expect(headers).not.toContain("authorization");
-        expect(init.redirect).toBe("error");
+        for (const i of [v1init, init]) {
+            const headers = JSON.stringify(i.headers ?? {}).toLowerCase();
+            expect(headers).not.toContain("key_1");
+            expect(headers).not.toContain("authorization");
+            expect(i.redirect).toBe("error");
+            expect(i.signal).toBeInstanceOf(AbortSignal);
+        }
     });
     it("treats an oversized /health body as unsupported and sends nothing", async () => {
         const fetchMock = fakeServer({
@@ -437,8 +467,129 @@ describe("the capability probe", () => {
             agent.tools[0].run({ amount: Infinity }),
             agent.tools[0].run({ when: new Date("nope") }),
         ]);
+        expect(capabilityGets(fetchMock)).toHaveLength(1);
         expect(healthGets(fetchMock)).toHaveLength(1);
         expect(enforcePosts(fetchMock)).toHaveLength(3);
+    });
+    it("shares one probe when /v1/capabilities answers", async () => {
+        const fetchMock = fakeServer({ v1: supportedAnswer });
+        const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+        await Promise.all([
+            agent.tools[0].run({ amount: Number.NaN }),
+            agent.tools[0].run({ amount: Infinity }),
+            agent.tools[0].run({ when: new Date("nope") }),
+        ]);
+        expect(capabilityGets(fetchMock)).toHaveLength(1);
+        expect(healthGets(fetchMock)).toHaveLength(0);
+        expect(enforcePosts(fetchMock)).toHaveLength(3);
+    });
+});
+describe("the capability is read from /v1/capabilities, then /health", () => {
+    beforeEach(() => {
+        resetClientRequestErrorCapability();
+        vi.spyOn(console, "error").mockImplementation(() => { });
+        vi.spyOn(console, "warn").mockImplementation(() => { });
+    });
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+    });
+    const unsupportedLogs = () => vi
+        .mocked(console.warn)
+        .mock.calls.filter((c) => JSON.stringify(c).includes("client_request_error"));
+    it("one GET and the flagged request when /v1/capabilities says supported", async () => {
+        const fetchMock = fakeServer({
+            v1: supportedAnswer,
+            health: reply(200, { status: "ok" }),
+        });
+        const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+        await agent.tools[0].run({ a: Number.NaN });
+        expect(capabilityGets(fetchMock)).toHaveLength(1);
+        expect(healthGets(fetchMock)).toHaveLength(0);
+        expect(enforcePosts(fetchMock)).toHaveLength(1);
+        expect(unsupportedLogs()).toHaveLength(0);
+    });
+    it("falls back to /health after a 404 and sends when it says supported", async () => {
+        const fetchMock = fakeServer({ health: supportedAnswer });
+        const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+        await agent.tools[0].run({ a: Number.NaN });
+        expect(capabilityGets(fetchMock)).toHaveLength(1);
+        expect(healthGets(fetchMock)).toHaveLength(1);
+        expect(enforcePosts(fetchMock)).toHaveLength(1);
+    });
+    it("falls back to /health when /v1/capabilities says unsupported", async () => {
+        const fetchMock = fakeServer({
+            v1: reply(200, { capabilities: { client_request_error: false } }),
+            health: supportedAnswer,
+        });
+        const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+        await agent.tools[0].run({ a: Number.NaN });
+        expect(capabilityGets(fetchMock)).toHaveLength(1);
+        expect(healthGets(fetchMock)).toHaveLength(1);
+        expect(enforcePosts(fetchMock)).toHaveLength(1);
+    });
+    it.each([
+        ["a network error", new Error("boom")],
+        ["a 503", reply(503, { capabilities: { client_request_error: true } })],
+        [
+            "an oversized body",
+            reply(200, {
+                capabilities: { client_request_error: true },
+                pad: "x".repeat(70000),
+            }),
+        ],
+    ])("falls back to /health when /v1/capabilities gives %s", async (_n, v1) => {
+        const fetchMock = fakeServer({ v1, health: supportedAnswer });
+        const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+        await agent.tools[0].run({ a: Number.NaN });
+        expect(healthGets(fetchMock)).toHaveLength(1);
+        expect(enforcePosts(fetchMock)).toHaveLength(1);
+    });
+    it("sends nothing and warns once when neither supports it", async () => {
+        const fetchMock = fakeServer({
+            health: reply(200, { status: "ok" }),
+        });
+        const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+        await agent.tools[0].run({ a: Number.NaN });
+        await agent.tools[0].run({ a: Number.NaN });
+        expect(capabilityGets(fetchMock)).toHaveLength(1);
+        expect(healthGets(fetchMock)).toHaveLength(1);
+        expect(enforcePosts(fetchMock)).toHaveLength(0);
+        expect(agent.tools[0].calls).toHaveLength(2);
+        expect(unsupportedLogs()).toHaveLength(1);
+    });
+    it("caches the final outcome: a clean /health after a failed /v1 is kept ten minutes", async () => {
+        const fetchMock = fakeServer({
+            v1: reply(503, {}),
+            health: reply(200, { status: "ok" }),
+        });
+        const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+        let now = Date.now();
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+        await agent.tools[0].run({ a: Number.NaN });
+        now += 5 * 60 * 1000;
+        await agent.tools[0].run({ a: Number.NaN });
+        expect(capabilityGets(fetchMock)).toHaveLength(1);
+        expect(healthGets(fetchMock)).toHaveLength(1);
+        clock.mockRestore();
+    });
+    it("caches an error for sixty seconds when both requests fail", async () => {
+        const fetchMock = fakeServer({
+            v1: new Error("down"),
+            health: new Error("down"),
+        });
+        const agent = await governed(EnforcementMode.OBSERVE, fetchMock);
+        let now = Date.now();
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+        await agent.tools[0].run({ a: Number.NaN });
+        now += 30 * 1000;
+        await agent.tools[0].run({ a: Number.NaN });
+        expect(healthGets(fetchMock)).toHaveLength(1);
+        now += 40 * 1000;
+        await agent.tools[0].run({ a: Number.NaN });
+        expect(healthGets(fetchMock)).toHaveLength(2);
+        expect(enforcePosts(fetchMock)).toHaveLength(0);
+        clock.mockRestore();
     });
 });
 //# sourceMappingURL=client-request-error.test.js.map
