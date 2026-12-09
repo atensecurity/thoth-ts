@@ -4,6 +4,10 @@ All notable changes to `@atensec/thoth` are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- A 402 from the enforcer whose body is a billing error now blocks with Thoth's own message and the reason code `billing_<code>`, whatever the `failOpen` setting, as the Python SDK does. Before, it was an ordinary rejection (`enforcer rejected request (status=402)`), so a workspace that had used its governed actions got no explanation. Any other 402 is unchanged. The message is logged once per reason, not once per tool call.
+
 ## 0.5.1 - 2026-11-29
 
 Requires platform: v0.6.44

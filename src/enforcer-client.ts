@@ -179,6 +179,59 @@ function isRetryableStatus(status: number): boolean {
   return status === 429 || status >= 500;
 }
 
+const BILLING_DEFAULT_MESSAGE =
+  "Thoth billing requires attention before governed actions can continue.";
+const BILLING_DEFAULT_CODE = "billing_error";
+// Reasons already logged, so a workspace that is out of actions logs once per reason, not once
+// per tool call. The Python and Go SDKs do the same.
+const billingLogged = new Set<string>();
+// A billing answer is a few hundred bytes; a body past this is not read.
+const MAX_BILLING_BODY_BYTES = 8 * 1024;
+
+/**
+ * A 402 whose body is a billing_error blocks with Thoth's own message, whatever the fail-open
+ * setting: fail-open covers outages, not an unpaid or exhausted workspace. Any other 402, or a
+ * billing_error on another status, is an ordinary rejection (undefined here). The wording and
+ * the reason code match the Python and Go SDKs; testdata/sdk/refusal_golden.json pins all three.
+ */
+async function billingDecision(
+  resp: Response,
+): Promise<EnforcementDecision | undefined> {
+  if (resp.status !== 402) return undefined;
+  let error: unknown;
+  try {
+    const text = await resp.text();
+    if (text.length > MAX_BILLING_BODY_BYTES) return undefined;
+    const parsed: unknown = JSON.parse(text);
+    error =
+      parsed !== null && typeof parsed === "object"
+        ? (parsed as Record<string, unknown>).error
+        : undefined;
+  } catch {
+    return undefined;
+  }
+  if (error === null || typeof error !== "object") return undefined;
+  const fields = error as Record<string, unknown>;
+  if (fields.type !== "billing_error") return undefined;
+  const message =
+    typeof fields.message === "string" && fields.message !== ""
+      ? fields.message
+      : BILLING_DEFAULT_MESSAGE;
+  const code =
+    typeof fields.code === "string" && fields.code !== ""
+      ? fields.code
+      : BILLING_DEFAULT_CODE;
+  if (!billingLogged.has(code)) {
+    billingLogged.add(code);
+    console.error("thoth: %s", message);
+  }
+  return {
+    decision: DecisionType.BLOCK,
+    reason: message,
+    decisionReasonCode: `billing_${code}`,
+  };
+}
+
 /**
  * Why a request could not be built. A closed set: the enforcer answers 422 to anything else,
  * so a class is never made up from an error message (which can quote a value).
@@ -531,6 +584,8 @@ export async function checkEnforce(
       signal: AbortSignal.timeout(5000),
     });
     if (!resp.ok) {
+      const billing = await billingDecision(resp);
+      if (billing !== undefined) return billing;
       if (config.failOpen && isRetryableStatus(resp.status)) {
         console.warn(
           "thoth: enforcer returned retryable status=%s, fail-open fallback to ALLOW (tool=%s)",
