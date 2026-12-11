@@ -310,8 +310,8 @@ async function probeCapability(base) {
 /**
  * In observe mode, tells the enforcer that a call's request could not be built, so the observe
  * summary counts it as a would-have-blocked. The request carries the class only: no arguments,
- * no scan findings, no error text. The reply is ignored and every failure is swallowed, so the
- * tool always runs. Enforce mode sends nothing: the SDK blocks the call itself.
+ * no scan findings, no error text. The reply is ignored and every failure is swallowed; the SDK
+ * blocks the call either way. Other mode labels send nothing.
  */
 export async function reportClientRequestError(config, toolName, sessionId, sessionToolCalls, error, enforcementTraceId, actionAttestationId) {
     if (config.enforcement !== EnforcementMode.OBSERVE)

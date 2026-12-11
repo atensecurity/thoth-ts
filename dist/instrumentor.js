@@ -74,6 +74,18 @@ const DEFAULT_ENVIRONMENT = ((typeof process !== "undefined" &&
     .trim()
     .toLowerCase();
 let failOpenEnvWarned = false;
+let clientEnforcementWarned = false;
+// The client's enforcement option once changed what the SDK did with a decision.
+// It only labels the request now; say so once.
+function warnClientEnforcementIgnored(mode) {
+    if (clientEnforcementWarned ||
+        mode === undefined ||
+        mode === EnforcementMode.BLOCK) {
+        return;
+    }
+    clientEnforcementWarned = true;
+    console.warn(`thoth: enforcement: "${mode}" is set in code but no longer changes enforcement; whether an agent observes or enforces is set in Thoth for the agent, and the SDK applies Thoth's decision`);
+}
 // THOTH_FAIL_OPEN once set the failOpen default. It is no longer read; say so once.
 function warnFailOpenEnvIgnored() {
     if (failOpenEnvWarned ||
@@ -694,6 +706,7 @@ function actingForShared(config, actor) {
  */
 export function openSession(config, options = {}) {
     warnFailOpenEnvIgnored();
+    warnClientEnforcementIgnored(config.enforcement);
     const apiUrl = resolveApiUrl(config);
     const cfg = { ...DEFAULTS, ...config };
     cfg.apiUrl = apiUrl;
@@ -823,8 +836,9 @@ export function openSession(config, options = {}) {
     void emitBehavioralEvent(llmInvocationEvent, cfg.apiUrl, cfg.apiKey ?? "").catch(() => undefined);
     const wrap = (toolName, originalRun) => {
         // Runs first, before any request about the call (telemetry, explain, enforce):
-        // arguments that cannot be built block the call in enforce mode and send nothing.
-        // Observe mode still runs the tool, and sends nothing that carries the arguments.
+        // arguments that cannot be built block the call and send nothing. A client
+        // labelled observe goes on to enforce(), which records the call without its
+        // arguments and then blocks it the same way.
         const guard = (args) => {
             if (cfg.enforcement === EnforcementMode.OBSERVE)
                 return;
@@ -840,25 +854,19 @@ export function openSession(config, options = {}) {
             if (cfg.enforcement === EnforcementMode.OBSERVE) {
                 const unbuildable = argsUnbuildableKind(args);
                 if (unbuildable !== undefined) {
-                    // Only the class is logged and sent, never a value. The record is best effort:
-                    // it never fails the call and waits no longer than its short timeouts.
-                    console.error("thoth: observe mode, request could not be built (tool=%s kind=%s)", toolName, unbuildable);
+                    // Only the class is logged and sent, never a value. The record is best effort
+                    // and waits no longer than its short timeouts; the call is blocked either way.
+                    console.error("thoth: tool arguments cannot be built into a request, call blocked (tool=%s kind=%s)", toolName, unbuildable);
                     await reportClientRequestError(cfg, toolName, sessionId, pendingSessionToolCalls(toolCalls, toolName), unbuildable, enforcementTraceId, actionAttestationId);
-                    return { effectiveArgs: args };
+                    throw createPolicyViolation(toolName, {
+                        decision: DecisionType.BLOCK,
+                        reason: "request could not be built",
+                    }, "request could not be built");
                 }
-                // Observe still asks the enforcer: it records what it would have held
-                // or blocked, which is what an operator reads to decide whether an
-                // agent is ready to enforce. The answer is only logged; the call always
-                // runs with its original arguments and an enforcer failure never fails it.
-                try {
-                    const observed = await checkEnforce(cfg, toolName, sessionId, pendingSessionToolCalls(toolCalls, toolName), toolArgsFromCall(args), enforcementTraceId, actionAttestationId);
-                    logDecision(toolName, observed, "observe", sessionId, enforcementTraceId, actionAttestationId);
-                }
-                catch {
-                    console.error(`thoth: observe-mode enforcer check failed for ${toolName}`);
-                }
-                return { effectiveArgs: args };
             }
+            // The decision is Thoth's: cfg.enforcement only labels the request. Whether
+            // the agent observes or enforces is set in Thoth for the agent; an observing
+            // agent gets ALLOW, with the would-be decision kept server-side.
             const decision = await checkEnforce(cfg, toolName, sessionId, pendingSessionToolCalls(toolCalls, toolName), toolArgsFromCall(args), enforcementTraceId, actionAttestationId);
             if (!decision.actionAttestationId) {
                 decision.actionAttestationId = actionAttestationId;

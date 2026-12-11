@@ -73,7 +73,6 @@ const governed = instrument(agent, {
   tenantId: "your-tenant-id",
   // apiUrl defaults to THOTH_API_URL, then https://api.atensecurity.com
   userId: "alice@example.com",
-  enforcement: "block", // default is "block"; options: observe | step_up | block | progressive
   // apiKey reads from THOTH_API_KEY env var automatically
 });
 
@@ -267,7 +266,6 @@ const wrappedFns = wrapAnthropicTools(
     tenantId: "acme-corp",
     apiUrl: "https://enforce.acme-corp.atensecurity.com",
     userId: "alice@acme.com",
-    enforcement: "step_up",
   },
 );
 
@@ -656,7 +654,7 @@ All options are passed as the second argument to `instrument()`, `wrapAnthropicT
 | `approvedScope`        | `string[]`                  | Yes      | —                | List of tool names this agent is authorized to call.                           |
 | `apiUrl`               | `string`                    | No       | `$THOTH_API_URL`, then `https://api.atensecurity.com` | Tenant API base URL used for both `/v1/enforce` and `/v1/events/batch`. Enterprise workspaces set their own host.        |
 | `userId`               | `string`                    | No       | `"system"`       | Identity of the user on whose behalf the agent acts.                           |
-| `enforcement`          | `EnforcementMode \| string` | No       | `"block"`        | Enforcement mode: `observe`, `step_up`, `block`, or `progressive`.             |
+| `enforcement`          | `EnforcementMode \| string` | No       | `"block"`        | Kept for compatibility; only labels the request. The agent's mode is set in Thoth. |
 | `failOpen`             | `boolean`                   | No       | `false`          | Allow on enforcer infrastructure failures (`network`, `timeout`, `5xx`). Set in code only; a `429` always blocks. |
 | `apiKey`               | `string`                    | No       | `$THOTH_API_KEY` | API key from the Aten dashboard.                                               |
 | `stepUpTimeoutMinutes` | `number`                    | No       | `15`             | How long to wait for human approval before timing out a step-up hold.          |
@@ -841,12 +839,15 @@ logs or other services do with the values.
 
 ## Enforcement Modes
 
-| Mode        | Value         | Behavior                                                                                                                          |
-| ----------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| Observe     | `observe`     | All tool calls pass through. Each call is still sent to the enforcer, which records what it would have held or blocked, and events are emitted for audit. No blocking, no step-up. Use for initial rollout and baselining. |
-| Step-Up     | `step_up`     | Suspicious calls trigger a human approval request. Tool execution is held until approved or timed out.                            |
-| Block       | `block`       | Calls that violate policy throw `ThothPolicyViolation` immediately before the tool executes.                                      |
-| Progressive | `progressive` | Escalating mode. The enforcer chooses the appropriate response per tool call based on policy rules.                               |
+Whether an agent observes or enforces is set in Thoth for the agent, not in code: in the
+dashboard, with `thothctl agents mode set`, with the Terraform resource `thoth_agent_enforcement`,
+or through the configuration MCP server. A signed-in admin makes that change. The SDK always
+applies Thoth's decision: ALLOW runs the tool, BLOCK and DEFER throw `ThothPolicyViolation`,
+STEP_UP holds the call until a person decides, and MODIFY applies the rewrite or throws.
+
+An agent in observe gets ALLOW for every call, and Thoth records what enforcing would have done.
+The `enforcement` option is kept for compatibility and only labels the request; a value other
+than `"block"` logs one warning.
 
 ---
 

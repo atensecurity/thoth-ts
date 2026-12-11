@@ -54,6 +54,11 @@ export interface ThothConfig {
   approvedScope: string[];
   tenantId: string;
   userId?: string;
+  /**
+   * Kept for compatibility; only labels the request. Whether the agent observes
+   * or enforces is set in Thoth for the agent, and the SDK applies Thoth's
+   * decision. A value other than BLOCK logs one warning.
+   */
   enforcement?: EnforcementMode;
   apiKey?: string;
   /**

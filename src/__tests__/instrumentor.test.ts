@@ -339,14 +339,16 @@ describe("instrument()", () => {
         ["NaN at depth 100", () => deepWith(Number.NaN, 100)],
         ["an invalid Date", () => ({ when: new Date("nope") })],
       ])(
-        "in observe mode runs the tool but sends no enforce, explain or argument request for %s",
+        "labelled observe, blocks %s and sends no explain or argument request",
         async (_n, build) => {
           const { agent, fetchMock } = await governed(EnforcementMode.OBSERVE);
           const errSpy = vi
             .spyOn(console, "error")
             .mockImplementation(() => {});
-          await agent.tools[0].run(build());
-          expect(agent.tools[0].calls).toHaveLength(1);
+          await expect(agent.tools[0].run(build())).rejects.toMatchObject({
+            reason: "request could not be built",
+          });
+          expect(agent.tools[0].calls).toHaveLength(0);
           const urls = fetchMock.mock.calls.map((c) => String(c[0]));
           expect(urls.some((u) => u.includes("/v1/enforce"))).toBe(false);
           expect(urls.some((u) => u.includes("/v1/explain"))).toBe(false);
@@ -354,9 +356,7 @@ describe("instrument()", () => {
             const body = String((call[1] as RequestInit | undefined)?.body);
             expect(body).not.toContain("tool_args");
           }
-          expect(JSON.stringify(errSpy.mock.calls)).toContain(
-            "request could not be built",
-          );
+          expect(JSON.stringify(errSpy.mock.calls)).toContain("call blocked");
           errSpy.mockRestore();
         },
       );
@@ -650,69 +650,219 @@ describe("instrument()", () => {
     ]);
   });
 
-  it("observe mode asks the enforcer and still runs the call with its original arguments", async () => {
-    const agent = new FakeAgent();
-    const fetchMock = vi.fn().mockImplementation((url: string) =>
-      Promise.resolve({
-        ok: true,
-        json: () =>
-          Promise.resolve(
-            url.includes("/v1/enforce")
-              ? {
-                  decision: "STEP_UP",
-                  hold_token: "tok_observed",
-                  modified_tool_args: { input: "[REDACTED]" },
-                }
-              : {},
-          ),
-      }),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    instrument(agent, {
-      agentId: "test",
-      approvedScope: ["read:data"],
-      tenantId: "trantor",
-      apiUrl,
-      enforcement: EnforcementMode.OBSERVE,
+  // The client's enforcement only labels the request: the SDK applies the decision
+  // Thoth returns. Whether an agent observes or enforces is set in Thoth for the agent.
+  describe("a client enforcement setting does not change Thoth's decision", () => {
+    const CLIENT_MODES = [
+      EnforcementMode.OBSERVE,
+      EnforcementMode.STEP_UP,
+      EnforcementMode.PROGRESSIVE,
+    ];
+
+    function serve(decision: Record<string, unknown>, hold?: unknown) {
+      const fetchMock = vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/v1/enforce/hold/")) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve(hold ?? { resolved: false }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve(url.endsWith("/v1/enforce") ? decision : {}),
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    function governed(enforcement: EnforcementMode) {
+      const agent = new FakeAgent();
+      instrument(agent, {
+        agentId: "test",
+        approvedScope: ["read:data"],
+        tenantId: "trantor",
+        apiUrl,
+        enforcement,
+        stepUpTimeoutMinutes: 1,
+        stepUpPollIntervalMs: 1,
+      });
+      return agent;
+    }
+
+    function enforceBodies(fetchMock: ReturnType<typeof serve>) {
+      return fetchMock.mock.calls
+        .filter((call) => String(call[0]).endsWith("/v1/enforce"))
+        .map((call) => JSON.parse(String((call[1] as RequestInit).body)));
+    }
+
+    it.each(CLIENT_MODES)("%s: a BLOCK refuses the call", async (mode) => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const fetchMock = serve({
+        decision: "BLOCK",
+        reason: "blocked by policy",
+      });
+      const agent = governed(mode);
+
+      await expect(agent.tools[0].run("original")).rejects.toBeInstanceOf(
+        ThothPolicyViolation,
+      );
+      expect(agent.tools[0].calls).toHaveLength(0);
+      expect(enforceBodies(fetchMock)[0].enforcement_mode).toBe(mode);
+      vi.restoreAllMocks();
     });
 
-    await agent.tools[0].run("original");
+    it.each(CLIENT_MODES)(
+      "%s: a STEP_UP holds, applies the rewrite and runs once approved",
+      async (mode) => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        const fetchMock = serve(
+          {
+            decision: "STEP_UP",
+            hold_token: "tok_held",
+            modified_tool_args: { input: "[REDACTED]" },
+          },
+          { resolved: true, resolution: "ALLOW" },
+        );
+        const agent = governed(mode);
 
-    expect(agent.tools[0].calls).toEqual([["original"]]);
-    const enforceCalls = fetchMock.mock.calls.filter((call) =>
-      String(call[0]).endsWith("/v1/enforce"),
+        await expect(agent.tools[0].run({ input: "original" })).resolves.toBe(
+          "result",
+        );
+        expect(agent.tools[0].calls).toEqual([[{ input: "[REDACTED]" }]]);
+        expect(
+          fetchMock.mock.calls.some((call) =>
+            String(call[0]).includes("/v1/enforce/hold/tok_held"),
+          ),
+        ).toBe(true);
+        vi.restoreAllMocks();
+      },
     );
-    expect(enforceCalls).toHaveLength(1);
-    expect(
-      fetchMock.mock.calls.some((call) =>
-        String(call[0]).includes("/v1/enforce/hold/"),
-      ),
-    ).toBe(false);
+
+    it.each(CLIENT_MODES)(
+      "%s: a STEP_UP that is denied refuses the call",
+      async (mode) => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        serve(
+          { decision: "STEP_UP", hold_token: "tok_held" },
+          { resolved: true, resolution: "BLOCK" },
+        );
+        const agent = governed(mode);
+
+        await expect(agent.tools[0].run("original")).rejects.toBeInstanceOf(
+          ThothPolicyViolation,
+        );
+        expect(agent.tools[0].calls).toHaveLength(0);
+        vi.restoreAllMocks();
+      },
+    );
+
+    it.each(CLIENT_MODES)("%s: an ALLOW runs the call", async (mode) => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      serve({ decision: "ALLOW" });
+      const agent = governed(mode);
+
+      await expect(agent.tools[0].run("original")).resolves.toBe("result");
+      expect(agent.tools[0].calls).toEqual([["original"]]);
+      vi.restoreAllMocks();
+    });
+
+    it.each([EnforcementMode.BLOCK, ...CLIENT_MODES])(
+      "%s: an agent observing in Thoth (ALLOW with a shadow decision) runs",
+      async (mode) => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        serve({
+          decision: "ALLOW",
+          decision_evidence: {
+            shadow_decision: { decision: "BLOCK", reason_code: "policy_block" },
+          },
+        });
+        const agent = governed(mode);
+
+        await expect(agent.tools[0].run("original")).resolves.toBe("result");
+        expect(agent.tools[0].calls).toEqual([["original"]]);
+        vi.restoreAllMocks();
+      },
+    );
+
+    it("labelled observe, an enforcer outage blocks unless fail-open is set in code", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockImplementation((url: string) =>
+            url.includes("/v1/enforce")
+              ? Promise.reject(new Error("enforcer down"))
+              : Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+          ),
+      );
+      const agent = governed(EnforcementMode.OBSERVE);
+
+      await expect(agent.tools[0].run("original")).rejects.toBeInstanceOf(
+        ThothPolicyViolation,
+      );
+      expect(agent.tools[0].calls).toHaveLength(0);
+      vi.restoreAllMocks();
+    });
   });
 
-  it("observe mode runs the call when the enforcer is down", async () => {
-    const agent = new FakeAgent();
-    vi.stubGlobal(
-      "fetch",
-      vi
-        .fn()
-        .mockImplementation((url: string) =>
-          url.includes("/v1/enforce")
-            ? Promise.reject(new Error("enforcer down"))
-            : Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+  describe("the client enforcement warning", () => {
+    async function freshInstrument() {
+      vi.resetModules();
+      return (await import("../instrumentor.js")).instrument;
+    }
+
+    it("warns once per process for a value other than the default", async () => {
+      vi.stubEnv("THOTH_TOOL_INVENTORY", "off");
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockResolvedValue({ ok: true, json: () => Promise.resolve({}) }),
+      );
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const fresh = await freshInstrument();
+      const options = {
+        agentId: "test",
+        approvedScope: ["read:data"],
+        tenantId: "trantor",
+        apiUrl,
+      };
+
+      fresh(new FakeAgent(), options);
+      fresh(new FakeAgent(), {
+        ...options,
+        enforcement: EnforcementMode.BLOCK,
+      });
+      expect(
+        warn.mock.calls.filter((c) =>
+          String(c[0]).includes("no longer changes enforcement"),
         ),
-    );
-    instrument(agent, {
-      agentId: "test",
-      approvedScope: ["read:data"],
-      tenantId: "trantor",
-      apiUrl,
-      enforcement: EnforcementMode.OBSERVE,
+      ).toHaveLength(0);
+
+      fresh(new FakeAgent(), {
+        ...options,
+        enforcement: EnforcementMode.OBSERVE,
+      });
+      fresh(new FakeAgent(), {
+        ...options,
+        enforcement: EnforcementMode.OBSERVE,
+      });
+      fresh(new FakeAgent(), {
+        ...options,
+        enforcement: EnforcementMode.PROGRESSIVE,
+      });
+      const notices = warn.mock.calls.filter((c) =>
+        String(c[0]).includes("no longer changes enforcement"),
+      );
+      expect(notices).toHaveLength(1);
+      expect(String(notices[0][0])).toContain("set in Thoth for the agent");
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
     });
-
-    await agent.tools[0].run("original");
-
-    expect(agent.tools[0].calls).toEqual([["original"]]);
   });
 
   it("raises ThothPolicyViolation on defer decision", async () => {
