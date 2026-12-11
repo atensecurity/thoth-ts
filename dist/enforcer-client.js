@@ -25,6 +25,11 @@ const REQUEST_NOT_BUILT = {
     decision: DecisionType.BLOCK,
     reason: "request could not be built",
 };
+// A 429 blocks with fail-open on or off.
+const RATE_LIMITED = {
+    decision: DecisionType.BLOCK,
+    reason: "enforcer rate limited (status=429)",
+};
 const FAIL_OPEN_FALLBACK = {
     decision: DecisionType.ALLOW,
     reason: "enforcer unavailable (fail-open)",
@@ -117,8 +122,10 @@ export function hasNonFiniteNumber(root, limit = MAX_WALK_NODES) {
     }
     return false;
 }
-function isRetryableStatus(status) {
-    return status === 429 || status >= 500;
+// What fail-open covers among HTTP statuses. A 429 is a refusal to decide, not an
+// outage: it blocks whatever the fail-open setting.
+function isOutageStatus(status) {
+    return status >= 500;
 }
 const BILLING_DEFAULT_MESSAGE = "Thoth billing requires attention before governed actions can continue.";
 const BILLING_DEFAULT_CODE = "billing_error";
@@ -439,8 +446,12 @@ export async function checkEnforce(config, toolName, sessionId, sessionToolCalls
             const billing = await billingDecision(resp);
             if (billing !== undefined)
                 return billing;
-            if (config.failOpen && isRetryableStatus(resp.status)) {
-                console.warn("thoth: enforcer returned retryable status=%s, fail-open fallback to ALLOW (tool=%s)", resp.status, toolName);
+            if (resp.status === 429) {
+                console.error("thoth: enforcer rate limited the request, BLOCK (status=%s tool=%s)", resp.status, toolName);
+                return RATE_LIMITED;
+            }
+            if (config.failOpen && isOutageStatus(resp.status)) {
+                console.warn("thoth: enforcer returned status=%s, fail-open fallback to ALLOW (tool=%s)", resp.status, toolName);
                 return {
                     decision: DecisionType.ALLOW,
                     reason: `enforcer unavailable (status=${resp.status}, fail-open)`,
@@ -449,7 +460,7 @@ export async function checkEnforce(config, toolName, sessionId, sessionToolCalls
             console.error("thoth: enforcer returned non-2xx, fail-closed fallback to BLOCK (status=%s tool=%s)", resp.status, toolName);
             return {
                 decision: DecisionType.BLOCK,
-                reason: isRetryableStatus(resp.status)
+                reason: isOutageStatus(resp.status)
                     ? `enforcer unavailable (status=${resp.status})`
                     : `enforcer rejected request (status=${resp.status})`,
             };

@@ -73,17 +73,16 @@ const DEFAULT_ENVIRONMENT = ((typeof process !== "undefined" &&
     "prod")
     .trim()
     .toLowerCase();
-function parseEnvBool(value) {
-    if (value === undefined)
-        return undefined;
-    const normalized = value.trim().toLowerCase();
-    if (!normalized)
-        return undefined;
-    if (["1", "true", "yes", "on"].includes(normalized))
-        return true;
-    if (["0", "false", "no", "off"].includes(normalized))
-        return false;
-    return undefined;
+let failOpenEnvWarned = false;
+// THOTH_FAIL_OPEN once set the failOpen default. It is no longer read; say so once.
+function warnFailOpenEnvIgnored() {
+    if (failOpenEnvWarned ||
+        typeof process === "undefined" ||
+        !process.env?.THOTH_FAIL_OPEN?.trim()) {
+        return;
+    }
+    failOpenEnvWarned = true;
+    console.warn("thoth: THOTH_FAIL_OPEN is set but is no longer honoured; enforcer failures block unless fail-open is set in code (failOpen: true)");
 }
 const DEFAULTS = {
     enforcement: EnforcementMode.BLOCK,
@@ -92,7 +91,8 @@ const DEFAULTS = {
     stepUpTimeoutMinutes: 15,
     stepUpPollIntervalMs: 5000,
     environment: DEFAULT_ENVIRONMENT || "prod",
-    failOpen: parseEnvBool(typeof process !== "undefined" ? process.env?.THOTH_FAIL_OPEN : undefined) ?? false,
+    // Set in code only: THOTH_FAIL_OPEN is not read.
+    failOpen: false,
 };
 function resolveSdkLogLevel() {
     const raw = ((typeof process !== "undefined" &&
@@ -693,6 +693,7 @@ function actingForShared(config, actor) {
  * server's, for example). instrument() is a session wrapping an agent's tools.
  */
 export function openSession(config, options = {}) {
+    warnFailOpenEnvIgnored();
     const apiUrl = resolveApiUrl(config);
     const cfg = { ...DEFAULTS, ...config };
     cfg.apiUrl = apiUrl;

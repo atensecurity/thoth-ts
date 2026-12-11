@@ -657,7 +657,7 @@ All options are passed as the second argument to `instrument()`, `wrapAnthropicT
 | `apiUrl`               | `string`                    | No       | `$THOTH_API_URL`, then `https://api.atensecurity.com` | Tenant API base URL used for both `/v1/enforce` and `/v1/events/batch`. Enterprise workspaces set their own host.        |
 | `userId`               | `string`                    | No       | `"system"`       | Identity of the user on whose behalf the agent acts.                           |
 | `enforcement`          | `EnforcementMode \| string` | No       | `"block"`        | Enforcement mode: `observe`, `step_up`, `block`, or `progressive`.             |
-| `failOpen`             | `boolean`                   | No       | `false`          | Allow on enforcer infrastructure failures (`network`, `429`, `5xx`).           |
+| `failOpen`             | `boolean`                   | No       | `false`          | Allow on enforcer infrastructure failures (`network`, `timeout`, `5xx`). Set in code only; a `429` always blocks. |
 | `apiKey`               | `string`                    | No       | `$THOTH_API_KEY` | API key from the Aten dashboard.                                               |
 | `stepUpTimeoutMinutes` | `number`                    | No       | `15`             | How long to wait for human approval before timing out a step-up hold.          |
 | `stepUpPollIntervalMs` | `number`                    | No       | `5000`           | How often to poll the enforcer for step-up approval status (milliseconds).     |
@@ -734,7 +734,6 @@ up automatically.
 | `THOTH_API_URL`   | Tenant API base URL for enforcement and events when `apiUrl` is not set; defaults to `https://api.atensecurity.com`.                                    | `https://enforce.<tenant>.<apex-domain>` |
 | `THOTH_AGENT_ID`  | The agent `init()` governs tools for, when `agentId` is not passed.                                                                 | `trader`                                 |
 | `THOTH_TENANT_ID` | Your tenant, read by `init()` when `tenantId` is not passed.                                                                        | `acme`                                   |
-| `THOTH_FAIL_OPEN` | Optional fail-open switch (`true/false`). When true, enforcer `network/429/5xx` failures return `ALLOW`. Auth failures still block. | `true`                                   |
 | `THOTH_LOG_LEVEL` | Optional SDK decision-log level override (`DEBUG`, `INFO`, `WARN`, `ERROR`). Falls back to `LOG_LEVEL` when unset.                  | `DEBUG`                                  |
 
 | `THOTH_DATA_HANDLING_TOOL_ARGUMENTS` | Optional `hash`, `redact` or `drop`: withhold tool-argument values from Thoth (see below). | `redact` |
@@ -861,8 +860,10 @@ The enforcer returns one of three decisions for each tool call:
 | `STEP_UP` | Call requires human approval. | SDK polls `/v1/enforce/hold/{token}` until approved or timed out. On timeout: `ThothPolicyViolation`. |
 | `BLOCK`   | Call violates policy.         | `ThothPolicyViolation` is thrown before the tool executes.                                            |
 
-By default, enforcer errors fail closed (`BLOCK`). Set `failOpen: true` (or `THOTH_FAIL_OPEN=true`)
-to allow on infrastructure failures (`network`, `429`, `5xx`). Authentication failures remain blocked.
+By default, enforcer errors fail closed (`BLOCK`). Set `failOpen: true` in code to allow on
+infrastructure failures (`network`, `timeout`, `5xx`). The `THOTH_FAIL_OPEN` variable is not read.
+A rate-limited check (HTTP 429) always blocks, with the reason `enforcer rate limited (status=429)`.
+Authentication failures remain blocked.
 
 ---
 

@@ -106,8 +106,10 @@ export interface ThothConfig {
      */
     environment?: string;
     /**
-     * When true, transport/availability failures from the enforcer (timeouts,
-     * 429, 5xx) return ALLOW so workloads continue.
+     * When true, transport/availability failures from the enforcer (network
+     * errors, timeouts, 5xx) return ALLOW so workloads continue. Rate limiting
+     * (429) and auth failures always block. Set in code only: the
+     * THOTH_FAIL_OPEN variable is not read. Defaults to false.
      */
     failOpen?: boolean;
     /**

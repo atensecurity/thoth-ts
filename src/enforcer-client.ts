@@ -37,6 +37,11 @@ const REQUEST_NOT_BUILT: EnforcementDecision = {
   decision: DecisionType.BLOCK,
   reason: "request could not be built",
 };
+// A 429 blocks with fail-open on or off.
+const RATE_LIMITED: EnforcementDecision = {
+  decision: DecisionType.BLOCK,
+  reason: "enforcer rate limited (status=429)",
+};
 const FAIL_OPEN_FALLBACK: EnforcementDecision = {
   decision: DecisionType.ALLOW,
   reason: "enforcer unavailable (fail-open)",
@@ -175,8 +180,10 @@ export function hasNonFiniteNumber(
   return false;
 }
 
-function isRetryableStatus(status: number): boolean {
-  return status === 429 || status >= 500;
+// What fail-open covers among HTTP statuses. A 429 is a refusal to decide, not an
+// outage: it blocks whatever the fail-open setting.
+function isOutageStatus(status: number): boolean {
+  return status >= 500;
 }
 
 const BILLING_DEFAULT_MESSAGE =
@@ -586,9 +593,17 @@ export async function checkEnforce(
     if (!resp.ok) {
       const billing = await billingDecision(resp);
       if (billing !== undefined) return billing;
-      if (config.failOpen && isRetryableStatus(resp.status)) {
+      if (resp.status === 429) {
+        console.error(
+          "thoth: enforcer rate limited the request, BLOCK (status=%s tool=%s)",
+          resp.status,
+          toolName,
+        );
+        return RATE_LIMITED;
+      }
+      if (config.failOpen && isOutageStatus(resp.status)) {
         console.warn(
-          "thoth: enforcer returned retryable status=%s, fail-open fallback to ALLOW (tool=%s)",
+          "thoth: enforcer returned status=%s, fail-open fallback to ALLOW (tool=%s)",
           resp.status,
           toolName,
         );
@@ -604,7 +619,7 @@ export async function checkEnforce(
       );
       return {
         decision: DecisionType.BLOCK,
-        reason: isRetryableStatus(resp.status)
+        reason: isOutageStatus(resp.status)
           ? `enforcer unavailable (status=${resp.status})`
           : `enforcer rejected request (status=${resp.status})`,
       };

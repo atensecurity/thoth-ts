@@ -604,8 +604,8 @@ describe("enforcer-client response mapping", () => {
           new DOMException("The operation timed out.", "TimeoutError"),
         ),
     ],
+    ["a 500", () => Promise.resolve({ ok: false, status: 500 })],
     ["a 503", () => Promise.resolve({ ok: false, status: 503 })],
-    ["a 429", () => Promise.resolve({ ok: false, status: 429 })],
     [
       "a body read that times out",
       () =>
@@ -833,6 +833,24 @@ describe("enforcer-client response mapping", () => {
     expect(bad.decision).toBe("BLOCK");
     expect(bad.reason).toBe("enforcer response not understood");
   });
+
+  it.each([true, false])(
+    "blocks a 429 as rate limited (failOpen=%s)",
+    async (failOpen) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({ ok: false, status: 429 }),
+      );
+      const decision = await checkEnforce(
+        buildConfig({ failOpen }),
+        "read:data",
+        "sess_1",
+        ["read:data"],
+      );
+      expect(decision.decision).toBe("BLOCK");
+      expect(decision.reason).toBe("enforcer rate limited (status=429)");
+    },
+  );
 
   it("names the status on a 5xx with fail-open off", async () => {
     vi.stubGlobal(
