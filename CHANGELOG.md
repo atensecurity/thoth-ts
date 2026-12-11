@@ -39,21 +39,20 @@ Requires platform: v0.6.44
 
 ### Fixed
 
-- Security fix in fail-open handling: a response the SDK cannot read, or a request it cannot build, now blocks the call instead of allowing it. Upgrade if you use fail-open.
+- Security fix in fail-open handling. Upgrade if you use fail-open.
 
 ### Added
 
 - Opt-in withholding of values at the source: set `dataHandlingToolArguments` (`hash`, `redact` or `drop`) and `dataHandlingPrompts` (`hash` or `drop`), or the `THOTH_DATA_HANDLING_*` environment variables. Needs the matching Thoth platform release.
-- Local scanning when tool arguments are withheld: the SDK scans the arguments in your process and sends counts and categories only (`client_findings`), never values. The scanner's ruleset hash is `9e7e25ec9d1f280b12f6006726cfc9efdaf5a0dc24585b08eb513e140ff3ae46`; a workspace relies on the report only after it sets `accept_local_scan` and lists that hash in `accepted_scanner_ruleset_hashes`.
+- Local scanning when tool arguments are withheld: the SDK scans the arguments in your process and sends counts and categories only (`client_findings`), never values. A workspace relies on the report only after it sets `accept_local_scan` and lists the scanner's ruleset hash in `accepted_scanner_ruleset_hashes`.
 - Local scan adds two categories, `mrn` and `dob` (labelled medical record numbers and dates of birth). These are pattern detectors and make no compliance or PHI claim.
 
 ## 0.3.0 - 2026-11-06
 
 ### Fixed
 
-- Security fix in argument handling: a held call that is approved now runs with the arguments Thoth redacted when it held the call. Upgrade.
+- Security fix in argument handling for held calls that are approved. Upgrade.
 - Observe mode now sends each call to Thoth, which records what would have been held or blocked. The tool always runs with its original arguments.
-- Enforce, explain and hold-status requests send the API key in both `X-Api-Key` and `Authorization: Bearer`.
 - A deferred action that Thoth holds for review is now waited on like any other held action.
 
 ### Added
@@ -70,7 +69,7 @@ Requires platform: v0.6.44
 ### Fixed
 
 - `actingFor(userId, fn, { sessionId })`: two users who name the same session never share one in Thoth.
-- README: the LangChain.js example now uses `governLangChainTools`. The earlier example governed no tools.
+- README: the LangChain.js example now uses `governLangChainTools`.
 
 ### Added
 
@@ -106,15 +105,14 @@ Requires platform: v0.6.44
 
 ### Changed
 
-- Default telemetry is limited to an explicit field allowlist and omits tool arguments and free-text context. See PRIVACY.md.
+- Default telemetry is limited to an explicit field allowlist and omits tool arguments and free-text context.
 - Telemetry delivery retries never replay a governed tool call.
-- The published package uses native Node ESM imports and contains only built output, source and user-facing docs.
 
 ## 0.1.19 - 2026-06-20
 
 ### Changed
 
-- Added an opt-in fail-open mode via `failOpen` / `THOTH_FAIL_OPEN` for when Thoth cannot be reached. Authentication failures always block.
+- Added an opt-in fail-open mode via `failOpen` for when Thoth cannot be reached. Authentication failures always block. (The `THOTH_FAIL_OPEN` variable this release also read is no longer read from 0.6.0.)
 
 ## 0.1.18 - 2026-05-14
 
