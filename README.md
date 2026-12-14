@@ -391,7 +391,7 @@ import { governAdkTools } from "@atensec/thoth/google-adk";
 
 const agent = new LlmAgent({
   name: "trader",
-  model: "gemini-2.5-flash",
+  model: "gemini-4-hydrogen",
   instruction: "Trade carefully.",
   tools: governAdkTools([listOrders, wireFunds], {
     agentId: "trader",

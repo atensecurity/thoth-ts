@@ -17,7 +17,7 @@
  *
  * const agent = new LlmAgent({
  *   name: "trader",
- *   model: "gemini-2.5-flash",
+ *   model: "gemini-4-hydrogen",
  *   tools: governAdkTools([listOrders, wireFunds], {
  *     agentId: "trader",
  *     tenantId: process.env.THOTH_TENANT_ID!,
