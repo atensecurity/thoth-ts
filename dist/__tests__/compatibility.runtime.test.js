@@ -131,6 +131,9 @@ function ensureHarness(stack, harness) {
     }
     return null;
 }
+// Loading each vendor runtime stack can take several seconds on a busy CI runner
+// (5.7 s seen against the 5 s default), so these tests get a longer limit.
+const RUNTIME_STACK_TIMEOUT_MS = 30000;
 describe("instrument() vendor runtime compatibility", () => {
     const apiUrl = "https://enforce.trantor.atensecurity.com";
     it.each(testStacks)("coexists with %s runtime stack on ALLOW for both wrapper orders", async (stack) => {
@@ -191,7 +194,7 @@ describe("instrument() vendor runtime compatibility", () => {
         finally {
             await innerHarness.cleanup?.();
         }
-    });
+    }, RUNTIME_STACK_TIMEOUT_MS);
     it.each(testStacks)("preserves BLOCK behavior with %s runtime stack on both wrapper orders", async (stack) => {
         const fetchMock = vi.fn().mockResolvedValue({
             ok: true,
@@ -252,6 +255,6 @@ describe("instrument() vendor runtime compatibility", () => {
         finally {
             await innerHarness.cleanup?.();
         }
-    });
+    }, RUNTIME_STACK_TIMEOUT_MS);
 });
 //# sourceMappingURL=compatibility.runtime.test.js.map
