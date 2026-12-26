@@ -1,5 +1,6 @@
 import { dataHandlingFor, localScanEnabled, } from "./data-handling.js";
 import { loadScanner } from "./local-scan.js";
+import { currentPromptRef } from "./prompt-ref.js";
 import { DecisionType, EnforcementMode, } from "./models.js";
 const FALLBACK = {
     decision: DecisionType.BLOCK,
@@ -206,6 +207,7 @@ function authHeaders(config) {
 // What a flagged request keeps when the client has any data handling configured.
 export const FLAGGED_IDENTIFIER_FIELDS = new Set([
     "agent_id",
+    "prompt_ref",
     "tenant_id",
     "user_id",
     "tool_name",
@@ -219,6 +221,7 @@ export const FLAGGED_IDENTIFIER_FIELDS = new Set([
     "enforcement_trace_id",
     "action_attestation_id",
     "data_classification",
+    "prompt_ref",
 ]);
 const HEALTH_BODY_LIMIT = 64 * 1024;
 const capabilityInFlight = new Map();
@@ -323,6 +326,7 @@ export async function reportClientRequestError(config, toolName, sessionId, sess
         const traceId = enforcementTraceId ?? config.enforcementTraceId;
         const attestationId = actionAttestationId ?? config.actionAttestationId ?? crypto.randomUUID();
         const handling = dataHandlingFor(config);
+        const promptRef = currentPromptRef();
         const full = {
             agent_id: config.agentId,
             tenant_id: config.tenantId,
@@ -337,6 +341,7 @@ export async function reportClientRequestError(config, toolName, sessionId, sess
                 ? defaultIdentityBinding(config)
                 : identifiersOnlyBinding(config),
             client_request_error: error,
+            ...(promptRef !== undefined && { prompt_ref: promptRef }),
             ...(traceId !== undefined && { enforcement_trace_id: traceId }),
             action_attestation_id: attestationId,
             ...(config.dataClassification !== undefined && {
@@ -397,6 +402,7 @@ export async function checkEnforce(config, toolName, sessionId, sessionToolCalls
     const metadata = config.policyContext !== undefined
         ? { policy_context: config.policyContext }
         : undefined;
+    const promptRef = currentPromptRef();
     // Built outside the try below: an invalid data-handling setting must throw,
     // never fall back to sending values unprotected.
     const enforcePayload = withDataHandling(config, {
@@ -410,6 +416,7 @@ export async function checkEnforce(config, toolName, sessionId, sessionToolCalls
         enforcement_mode: config.enforcement,
         environment: config.environment,
         identity_binding: defaultIdentityBinding(config),
+        ...(promptRef !== undefined && { prompt_ref: promptRef }),
         ...(toolArgs !== undefined && { tool_args: toolArgs }),
         ...(metadata !== undefined && { metadata }),
         ...(enforcementTraceId !== undefined && {

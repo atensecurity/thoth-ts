@@ -1,5 +1,6 @@
 export { instrument } from "./instrumentor.js";
 export { init, actingFor, shutdown } from "./auto.js";
+export { withPromptRef } from "./prompt-ref.js";
 export { ThothClient } from "./client.js";
 export { ThothPolicyViolation } from "./models.js";
 export { EnforcementMode, DecisionType, SourceType, EventType, } from "./models.js";

@@ -4,6 +4,7 @@ import {
   type DataHandlingOptions,
 } from "./data-handling.js";
 import { loadScanner } from "./local-scan.js";
+import { currentPromptRef } from "./prompt-ref.js";
 import {
   EnforcementDecision,
   DecisionType,
@@ -284,6 +285,7 @@ function authHeaders(config: { apiKey?: string }): Record<string, string> {
 // What a flagged request keeps when the client has any data handling configured.
 export const FLAGGED_IDENTIFIER_FIELDS: ReadonlySet<string> = new Set([
   "agent_id",
+  "prompt_ref",
   "tenant_id",
   "user_id",
   "tool_name",
@@ -297,6 +299,7 @@ export const FLAGGED_IDENTIFIER_FIELDS: ReadonlySet<string> = new Set([
   "enforcement_trace_id",
   "action_attestation_id",
   "data_classification",
+  "prompt_ref",
 ]);
 
 const HEALTH_BODY_LIMIT = 64 * 1024;
@@ -425,6 +428,7 @@ export async function reportClientRequestError(
     const attestationId =
       actionAttestationId ?? config.actionAttestationId ?? crypto.randomUUID();
     const handling = dataHandlingFor(config);
+    const promptRef = currentPromptRef();
     const full: Record<string, unknown> = {
       agent_id: config.agentId,
       tenant_id: config.tenantId,
@@ -440,6 +444,7 @@ export async function reportClientRequestError(
           ? defaultIdentityBinding(config)
           : identifiersOnlyBinding(config),
       client_request_error: error,
+      ...(promptRef !== undefined && { prompt_ref: promptRef }),
       ...(traceId !== undefined && { enforcement_trace_id: traceId }),
       action_attestation_id: attestationId,
       ...(config.dataClassification !== undefined && {
@@ -528,6 +533,7 @@ export async function checkEnforce(
     config.policyContext !== undefined
       ? { policy_context: config.policyContext }
       : undefined;
+  const promptRef = currentPromptRef();
   // Built outside the try below: an invalid data-handling setting must throw,
   // never fall back to sending values unprotected.
   const enforcePayload = withDataHandling(
@@ -543,6 +549,7 @@ export async function checkEnforce(
       enforcement_mode: config.enforcement,
       environment: config.environment,
       identity_binding: defaultIdentityBinding(config),
+      ...(promptRef !== undefined && { prompt_ref: promptRef }),
       ...(toolArgs !== undefined && { tool_args: toolArgs }),
       ...(metadata !== undefined && { metadata }),
       ...(enforcementTraceId !== undefined && {
