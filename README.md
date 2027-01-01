@@ -805,7 +805,7 @@ result as `client_findings` next to `data_handling`:
 - The report names the scanner (`atensec-thoth-ts`), its version and its ruleset hash. Thoth cannot
   verify a client scan: a workspace relies on it only after the owner sets `accept_local_scan` and
   lists the hash in `accepted_scanner_ruleset_hashes`. The hash this SDK sends is
-  `9e7e25ec9d1f280b12f6006726cfc9efdaf5a0dc24585b08eb513e140ff3ae46`. Findings only ever raise a
+  `f1efa71400ed5c123b4fad9c0a2a77a87f519774bb67c40a812e3149520ccc61`. Findings only ever raise a
   decision.
 - A check that cannot finish (an error, arguments deeper than 16 levels or beyond 5,000 values for
   `dlp` and `recipient`, non-ASCII text in recipient fields that engines read differently, a report

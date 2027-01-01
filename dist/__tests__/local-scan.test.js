@@ -11,7 +11,7 @@ const GOLDEN = JSON.parse(readFileSync(join(pkgRoot, "testdata/sdk/detectors_gol
 // Changing any detector changes this value on purpose. It is the same pin the
 // enforcer and the Python SDK hold; update the spec, the golden, every vendored
 // copy and every pin in one pull request.
-const PINNED_RULESET_HASH = "9e7e25ec9d1f280b12f6006726cfc9efdaf5a0dc24585b08eb513e140ff3ae46";
+const PINNED_RULESET_HASH = "f1efa71400ed5c123b4fad9c0a2a77a87f519774bb67c40a812e3149520ccc61";
 const scanner = new LocalScanner(SPEC, { version: "9.9.9" });
 function featuresDir() {
     let current = here;
